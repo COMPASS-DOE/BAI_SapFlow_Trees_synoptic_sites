@@ -1,34 +1,125 @@
 ---
 title: "BAI_synoptics"
 author: "Roberta Peixoto"
-format: html
-editor: visual
+date: today
+format:
+  pdf:
+    toc: true
+    number-sections: true
+output-dir: "BAI_SapFlow_trees_synoptic_sites/PDF"
 ---
 
-## BAI
+## Setup
 
-```{r}
+```{r setup, echo=FALSE, message=FALSE}
+# ============================== SETUP ==============================
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+
 library(dplR)
 library(readxl)
-library(dplyr)
-library(tidyr)
+library(tidyverse)
+library(stringr)
+library(patchwork)
+library(lubridate)
+library(strucchange)
+library(ggpubr)
+library(rstatix)
+library(kableExtra)
 
+# sig_star(): converts a p-value into standard asterisk notation, used
+# across every Wilcoxon comparison chunk in this document (raw BAI,
+# BAI/BA pairwise, and year-by-year tests).
+sig_star <- function(p) {
+  case_when(
+    is.na(p)  ~ "ns",
+    p < 0.001 ~ "***",
+    p < 0.01  ~ "**",
+    p < 0.05  ~ "*",
+    TRUE      ~ "ns"
+  )
+}
+```
+
+## BAI calculation
+
+```{r}
+# ============================== BAI CALCULATION ==============================
+# Ring-width data lives in one sheet PER SITE (GWI, MSM, CRC, OWC, PTR) -- the
+# "DT" sheet is empty and is skipped. Each sheet has several side-by-side
+# tables (not one), each with its own "Year" header on the same row -- so we
+# scan for every literal "Year" cell to find the header row and the start
+# column of each block, rather than assuming a fixed skip/column. Header row
+# position also varies by sheet (OWC has one extra blank row that
+# GWI/MSM/CRC/PTR don't have), which is why this detects the row dynamically
+# instead of hardcoding skip = 1.
+#
+# WHY bai.out() (not bai.in()): several cores are "not to pith" (see sapwood
+# metadata comments). bai.out() anchors the radius series to the known DBH at
+# the outer/bark end and works BACKWARD toward the pith, so it does not
+# require the core to reach the pith. bai.in() is the opposite: it requires
+# d2pith (distance from innermost measured ring to pith) and works pith-to-
+# bark.
 
 zone_colors <- c( "UP"    = "#A5D6AF",
                   "TR"    = "#B891C4",
                   "TR D"  = "orange",
+                  "D"     = "orange",
                   "SWAMP" = "#779ECB"
                   )
 
-# =============================================================================
-# WHY bai.out() (not bai.in()): several cores are "not to pith" (see sapwood
-# metadata comments). bai.out() anchors the radius series to the known DBH
-# at the outer/bark end and works BACKWARD toward the pith, so it does not
-# require the core to reach the pith. bai.in() is the opposite: it requires
-# d2pith (distance from innermost measured ring to pith) and works pith-to-
-# bark -- wrong tool here since that's exactly what's unknown/unmeasured for
-# not-to-pith cores.
-# =============================================================================
+site_sheets <- c("GWI", "MSM", "CRC", "OWC", "PTR")   # DT sheet is empty -- excluded
+
+ring_long <- data.frame()
+
+for (s in site_sheets) {
+
+  raw <- read_excel("bai_data.xlsx", sheet = s, col_names = FALSE)
+  raw_mat <- as.matrix(raw)
+
+  year_hits <- which(trimws(raw_mat) == "Year", arr.ind = TRUE)
+  if (nrow(year_hits) == 0) next
+
+  header_row <- year_hits[1, "row"]
+  block_start_cols <- sort(year_hits[year_hits[, "row"] == header_row, "col"])
+
+  header_vals <- trimws(as.character(raw_mat[header_row, ]))
+  data_rows   <- as.data.frame(raw[(header_row + 1):nrow(raw), ], stringsAsFactors = FALSE)
+
+  for (b in seq_along(block_start_cols)) {
+
+    start_col <- block_start_cols[b]
+    end_col   <- if (b < length(block_start_cols)) block_start_cols[b + 1] - 1 else ncol(data_rows)
+
+    block <- data_rows[, start_col:end_col, drop = FALSE]
+    names(block) <- header_vals[start_col:end_col]
+    names(block)[1] <- "Year"
+
+    block$Year <- as.integer(as.character(block$Year))
+    block <- block[!is.na(block$Year), ]
+
+    core_cols <- names(block)[-1]
+
+    for (cid in core_cols) {
+      if (is.na(cid) || trimws(cid) == "") next
+
+      vals <- suppressWarnings(as.numeric(as.character(block[[cid]])))
+      keep <- !is.na(vals)
+      if (sum(keep) == 0) next
+
+      block_df <- data.frame(
+        Year          = block$Year[keep],
+        Core_ID       = cid,
+        ring_width_mm = vals[keep],
+        stringsAsFactors = FALSE
+      )
+      ring_long <- rbind(ring_long, block_df)
+    }
+  }
+}
+
+core_parts <- str_match(ring_long$Core_ID, "^(\\S+)\\s+(\\S+)\\s+(.+)$")
+ring_long$Site <- core_parts[, 2]
+ring_long$Plot <- core_parts[, 3]
 
 # 1. wide ring-width matrix: rows = Year (ascending), cols = Core_ID, values in mm
 rw_wide <- ring_long %>%
@@ -43,7 +134,6 @@ rownames(rwl) <- years
 # 2. DBH per core, from sapwood metadata sheet (header is on row 2, not row 1)
 meta <- read_excel("bai_data.xlsx", sheet = "sapwood", skip = 1)
 
-# =============================================================================
 # DATA FIX -- OWC UP 107: "DBH (m) from core" (0.164 m) is WRONG for this
 # tree. Confirmed via ring_check diagnostic: its own measured ring-width sum
 # (128 mm of cumulative growth) exceeds the radius implied by that DBH
@@ -51,7 +141,6 @@ meta <- read_excel("bai_data.xlsx", sheet = "sapwood", skip = 1)
 # values downstream. "DBH (m) field" (0.645 m) IS consistent with the ring
 # series (radius 322.5 mm), so it's substituted in for this one tree only.
 # All other cores keep the normal core-DBH-first, field-DBH-fallback rule.
-# =============================================================================
 meta <- meta %>%
   rename(Core_ID = `core ID`) %>%
   mutate(
@@ -66,11 +155,10 @@ diam_df <- data.frame(
   diam   = meta$DBH_mm[match(colnames(rwl), meta$Core_ID)]
 )
 
-cat("Cores in ring data with NO DBH match in sapwood sheet (check Core_ID naming/format):\n")
-print(diam_df$series[is.na(diam_df$diam)])
+# cores with no DBH match are dropped below (bai.out requires a value for
+# every series); surfaced as a table only if non-empty
+unmatched_cores <- diam_df$series[is.na(diam_df$diam)]
 
-# 3. BAI, mm^2 per year, per core -- drop cores with no DBH match (bai.out
-# requires a value for every series; NA rows will error otherwise)
 keep_cols <- diam_df$series[!is.na(diam_df$diam)]
 rwl_matched  <- rwl[, keep_cols, drop = FALSE]
 diam_matched <- diam_df[!is.na(diam_df$diam), ]
@@ -84,16 +172,29 @@ bai_long <- bai_out %>%
   filter(!is.na(BAI_mm2)) %>%
   left_join(ring_long %>% distinct(Site, Plot, Core_ID), by = "Core_ID")
 
-cat("\nBAI rows computed:", nrow(bai_long), "\n")
-cat("Trees with BAI, per Site x Plot:\n")
-print(bai_long %>% distinct(Site, Plot, Core_ID) %>% count(Site, Plot), n = Inf)
-
-head(bai_long, 15)
+trees_per_site_plot <- bai_long %>% distinct(Site, Plot, Core_ID) %>% count(Site, Plot)
 ```
 
-## BAI - timeseries
+```{r}
+# ---- quality-check table (only renders if something was actually dropped) ----
+if (length(unmatched_cores) > 0) {
+  kbl(data.frame(Core_ID = unmatched_cores), booktabs = TRUE, escape = TRUE,
+      col.names = "Core with no DBH match (excluded)") %>%
+    kable_styling(latex_options = c("hold_position"))
+}
+```
 
 ```{r}
+# ---- trees-per-site/plot summary table ----
+kbl(trees_per_site_plot, booktabs = TRUE, escape = TRUE,
+    col.names = c("Site", "Plot", "N trees"),
+    caption = "Trees with BAI computed, by Site and Plot") %>%
+  kable_styling(latex_options = c("hold_position", "striped"))
+```
+
+## BAI over time - mean SD by site
+
+```{r BAI - time , fig.width=14, fig.height=12}
 
 bai_ts <- bai_long %>%
   mutate(Plot = recode(Plot, "D" = "TR D"),
@@ -106,14 +207,11 @@ bai_ts <- bai_long %>%
     .groups = "drop"
   )
 
-bai_ts %>%filter(Year > 1950) %>%
+bai_ts %>% filter(Year > 1950) %>%
   ggplot(aes(x = Year, y = mean_BAI_mm2, color = Plot, fill = Plot)) +
   geom_ribbon(aes(ymin = mean_BAI_mm2 - sd_BAI_mm2, ymax = mean_BAI_mm2 + sd_BAI_mm2),
               alpha = 0.2, color = NA) +
-  geom_vline(xintercept = 2015,
-             color = "darkgray",
-             linewidth = 0.8,
-             linetype = "dashed")+
+  geom_vline(xintercept = 2015, color = "darkgray", linewidth = 0.8, linetype = "dashed") +
   geom_line(linewidth = 0.6) +
   facet_wrap(~Site, scales = "free_y") +
   scale_color_manual(values = zone_colors) +
@@ -124,9 +222,10 @@ bai_ts %>%filter(Year > 1950) %>%
   theme_bw()
 ```
 
-## BAI- Wilcox UP vs TR
+## Raw BAI (not normalized to basal area), paired Wilcoxon test by year, per site — UP vs TR, 1950-2020.
 
 ```{r}
+
 bai_summary <- bai_long %>%
   mutate(Plot = recode(Plot, "D" = "TR D")) %>%
   group_by(Site, Plot, Year) %>%
@@ -150,8 +249,13 @@ wilcox_by_site_raw <- bai_up_tr_raw %>%
   ungroup() %>%
   mutate(label = sig_star(p.value))
 
-print(wilcox_by_site_raw, n = Inf)
+kbl(wilcox_by_site_raw, booktabs = TRUE, escape = TRUE, digits = 4,
+    col.names = c("Site", "N years", "p-value", "Sig."),
+    caption = "Paired Wilcoxon, raw BAI: UP vs TR (1950-2020)") %>%
+  kable_styling(latex_options = c("hold_position", "striped"))
+```
 
+```{r, fig.width=14, fig.height=12}
 y_pos_raw <- bai_up_tr_raw %>% group_by(Site) %>% summarise(y = quantile(mean_BAI_mm2, 0.97, na.rm = TRUE), .groups = "drop")
 sig_pos_raw <- wilcox_by_site_raw %>%
   left_join(y_pos_raw, by = "Site") %>%
@@ -167,18 +271,9 @@ bai_up_tr_raw %>%
   theme_bw()
 ```
 
-## BAI/BA - Plot average
+## Relative growth = BAI normalized to each tree's most recent basal area (BAI/BA) — comparable growth rate across trees of different sizes. 
 
-```{r}
-
-# BA of the last (most recent) year per tree = pi*(DBH/2)^2.
-#
-# Built directly from diam_df (created once, in the "BAI" chunk, and never
-# mutated/renamed afterward) instead of from diam_matched -- diam_matched
-# gets reused/reassigned elsewhere in this document, so depending on its
-# column names here is fragile across re-runs/out-of-order chunk execution.
-# This version is idempotent: safe to run any number of times, in any order,
-# as long as diam_df and keep_cols already exist from the "BAI" chunk.
+```{r, fig.width=14, fig.height=12}
 diam_ba <- diam_df %>%
   filter(series %in% keep_cols) %>%
   mutate(BA_last_mm2 = pi * (diam / 2)^2) %>%
@@ -188,7 +283,8 @@ diam_ba <- diam_df %>%
 # BAI_mm2 and BA_last_mm2 are both mm2. BAI_norm = BAI_mm2/BA_last_mm2 is
 # a dimensionless area-per-area ratio per year -- numerically identical
 # whether labeled mm2 mm-2 yr-1 or cm2 cm-2 yr-1 (units cancel), so
-# "cm2 cm-2 yr-1" below is correct without any rescaling of the values.
+# "cm2 cm-2 yr-1" below is without any rescaling of the values.
+
 bai_norm <- bai_long %>%
   left_join(diam_ba %>% select(Core_ID, BA_last_mm2), by = "Core_ID") %>%
   mutate(
@@ -202,11 +298,7 @@ bai_norm <- bai_long %>%
     BAI_norm = BAI_mm2 / BA_last_mm2
   )
 
-zone_colors_dying <- c(
-  "UP"       = "#A5D6AF",
-  "TR"       = "#B891C4",
-  "TR dying" = "orange"
-)
+zone_colors_dying <- c("UP" = "#A5D6AF", "TR" = "#B891C4", "TR dying" = "orange")
 
 bai_norm_summary <- bai_norm %>%
   group_by(Site, Plot, Year) %>%
@@ -217,79 +309,36 @@ bai_norm_summary <- bai_norm %>%
     .groups = "drop"
   )
 
-print(bai_norm_summary, n = Inf)
-
 bai_norm_summary %>%
   filter(Year > 1950) %>%
-  ggplot(aes(
-    x = Year,
-    y = mean_BAI_norm,
-    color = Plot,
-    group = Plot
-  )) +
-  geom_errorbar(
-    aes(ymin = mean_BAI_norm - sd_BAI_norm, ymax = mean_BAI_norm + sd_BAI_norm),
-    width = 0.3, alpha = 0.5
-  ) +
+  ggplot(aes(x = Year, y = mean_BAI_norm, color = Plot, group = Plot)) +
+  geom_errorbar(aes(ymin = mean_BAI_norm - sd_BAI_norm, ymax = mean_BAI_norm + sd_BAI_norm),
+                width = 0.3, alpha = 0.5) +
   geom_line(linewidth = 0.5) +
   geom_point(size = 1.6) +
   facet_wrap(~Site, scales = "free_y") +
   scale_color_manual(values = zone_colors_dying) +
-  labs(
-    x = "Year",
-    y = expression("BAI/BA (cm"^2*" cm"^-2*" yr"^-1*")"),
-    title = "Annual mean BAI/BA by Plot, faceted by Site",
-    subtitle = "Points = annual tree mean, error bars = +/- SD, lines connect years",
-    color = "Plot"
-  ) +
+  labs(x = "Year", y = expression("BAI/BA (cm"^2*" cm"^-2*" yr"^-1*")"),
+       title = "Annual mean BAI/BA by Plot, faceted by Site",
+       subtitle = "Points = annual tree mean, error bars = +/- SD, lines connect years",
+       color = "Plot") +
   theme_bw()
 ```
 
-## BAI/BA - Wilcox UP vs TR
+## Pairwise paired Wilcoxon on relative growth (BAI/BA) across all three plots (UP, TR, TR dying), Holm-corrected within each site (up to 3 comparisons per site).
 
-```{r}
+```{r, fig.width=14, fig.height=12}
 
-# testing difference in relative growth between plots - data paired by year
+plot_display_labels <- c("UP" = "UP", "TR" = "TR", "TR dying" = "TR dying")
 
-diam_ba <- diam_df %>%
-  filter(series %in% keep_cols) %>%
-  mutate(BA_last_mm2 = pi * (diam / 2)^2) %>%
-  rename(Core_ID = series)
-
-# unit check: rwl (ring widths) and diam/DBH_mm are both in mm, so
-# BAI_mm2 and BA_last_mm2 are both mm2. BAI_norm = BAI_mm2/BA_last_mm2 is
-# a dimensionless area-per-area ratio per year -- numerically identical
-# whether labeled mm2 mm-2 yr-1 or cm2 cm-2 yr-1 (units cancel), so
-# "cm2 cm-2 yr-1" below is correct without any rescaling of the values.
-bai_norm <- bai_long %>%
-  left_join(diam_ba %>% select(Core_ID, BA_last_mm2), by = "Core_ID") %>%
-  mutate(
-    # both "D" and "TR D" appear as distinct raw Plot labels -- collapse
-    # both into a single working level "TR D" (kept as "TR D", not "TR
-    # dying" -- the "dying" version is display-only, applied later via
-    # scale_fill_manual(labels = ...))
-    Plot = case_when(
-      Plot %in% c("D", "TR D") ~ "TR D",
-      TRUE                     ~ Plot
-    ),
-    Plot = factor(Plot, levels = c("UP", "TR", "TR D")),
-    BAI_norm = BAI_mm2 / BA_last_mm2
-  )
-
-zone_colors_dying <- c(
-  "UP"   = "#A5D6AF",
-  "TR"   = "#B891C4",
-  "TR D" = "orange"
-)
-plot_display_labels <- c("UP" = "UP", "TR" = "TR", "TR D" = "TR dying")
 
 bai_summary_norm <- bai_norm %>%
   group_by(Site, Plot, Year) %>%
   summarise(n = n(), mean_BAI_norm = mean(BAI_norm, na.rm = TRUE), .groups = "drop")
 
 bai_3groups_norm <- bai_summary_norm %>%
-  filter(Plot %in% c("UP", "TR", "TR D"), Year >= 1950, Year <= 2020) %>%
-  mutate(Plot = factor(Plot, levels = c("UP", "TR", "TR D")))
+  filter(Plot %in% c("UP", "TR", "TR dying"), Year >= 1950, Year <= 2020) %>%
+  mutate(Plot = factor(Plot, levels = c("UP", "TR", "TR dying")))              
 
 plot_pairs <- combn(levels(bai_3groups_norm$Plot), 2, simplify = FALSE)
 
@@ -300,8 +349,7 @@ run_pair_test <- function(df, plot_a, plot_b) {
   # never create that column at all (it only creates columns for values
   # actually present in the data) -- bail out early instead of erroring
   if (!(plot_a %in% sub$Plot) || !(plot_b %in% sub$Plot)) {
-    return(tibble(comparison = paste0(plot_a, " vs ", plot_b),
-                   n_years = 0L, p.value = NA_real_))
+    return(tibble(comparison = paste0(plot_a, " vs ", plot_b), n_years = 0L, p.value = NA_real_))
   }
 
   wide <- sub %>%
@@ -310,12 +358,10 @@ run_pair_test <- function(df, plot_a, plot_b) {
     filter(!is.na(.data[[plot_a]]), !is.na(.data[[plot_b]]))
 
   if (nrow(wide) < 3) {
-    return(tibble(comparison = paste0(plot_a, " vs ", plot_b),
-                   n_years = nrow(wide), p.value = NA_real_))
+    return(tibble(comparison = paste0(plot_a, " vs ", plot_b), n_years = nrow(wide), p.value = NA_real_))
   }
   wt <- wilcox.test(wide[[plot_a]], wide[[plot_b]], paired = TRUE)
-  tibble(comparison = paste0(plot_a, " vs ", plot_b),
-         n_years = nrow(wide), p.value = wt$p.value)
+  tibble(comparison = paste0(plot_a, " vs ", plot_b), n_years = nrow(wide), p.value = wt$p.value)
 }
 
 wilcox_by_site_norm <- bai_3groups_norm %>%
@@ -330,10 +376,13 @@ wilcox_by_site_norm <- bai_3groups_norm %>%
          label  = sig_star(p_holm)) %>%                  # tests run at that site
   ungroup()
 
-cat("Pairwise Wilcoxon (paired by year), UP/TR/TR D, per Site (Holm-adjusted within Site):\n")
-print(wilcox_by_site_norm, n = Inf)
+kbl(wilcox_by_site_norm, booktabs = TRUE, escape = TRUE, digits = 4,
+    col.names = c("Site", "Comparison", "N years", "p-value", "p-Holm", "Sig."),
+    caption = "Paired Wilcoxon, normalized BAI/BA (Holm-adjusted within Site)") %>%
+  kable_styling(latex_options = c("hold_position", "striped"))
+```
 
-# ── significance label positions -- stacked if a site has 2-3 pairs ────────
+```{r, fig.width=14, fig.height=12}
 y_pos_norm <- bai_3groups_norm %>%
   group_by(Site) %>%
   summarise(y = quantile(mean_BAI_norm, 0.97, na.rm = TRUE), .groups = "drop")
@@ -351,9 +400,7 @@ sig_pos_norm <- wilcox_by_site_norm %>%
 bai_3groups_norm %>%
   ggplot(aes(x = Plot, y = mean_BAI_norm, fill = Plot)) +
   geom_boxplot(outlier.shape = NA, alpha = 0.8) +
-  geom_text(data = sig_pos_norm,
-            aes(x = 2, y = y_stacked, label = label_full),
-            inherit.aes = FALSE, size = 3.2) +
+  geom_text(data = sig_pos_norm, aes(x = 2, y = y_stacked, label = label_full), inherit.aes = FALSE, size = 3.2) +
   facet_wrap(~Site, scales = "free_y") +
   scale_fill_manual(values = zone_colors_dying, labels = plot_display_labels) +
   scale_x_discrete(labels = plot_display_labels) +
@@ -363,40 +410,24 @@ bai_3groups_norm %>%
   theme_bw()
 ```
 
-## BAI/BA - TREE_ID
+## Per-tree trajectories of relative growth (BAI/BA).
 
-```{r}
+```{r, fig.width=14, fig.height=12}
 bai_norm %>%
   filter(Year > 1950) %>%
-  ggplot(aes(x = Year,
-             y = BAI_norm,
-             color = Plot,
-             fill = Plot,
-             group = Core_ID)) +
+  ggplot(aes(x = Year, y = BAI_norm, color = Plot, fill = Plot, group = Core_ID)) +
   geom_point(alpha = 0.4) +
   geom_smooth(se = FALSE, linewidth = 1) +
   facet_wrap(~Site, scales = "free_y") +
   scale_color_manual(values = zone_colors) +
   scale_fill_manual(values = zone_colors) +
-  labs(
-    y = "BAI / BA (last year)",
-    title = "Normalized BAI per tree"
-  ) +
+  labs(y = "BAI / BA (last year)", title = "Normalized BAI per tree") +
   theme_bw()
-
 ```
 
-## BAI/BA Year by Year test
+## Year-by-year, per-site Wilcoxon test (unpaired, individual tree relative growth BAI/BA) — answers "in year X, are TR and UP trees already significantly different at this site?", run across all years to see WHEN divergence starts rather than only whether it exists on average. Holm correction is applied per site (\~70 tests each), not globally across all sites, which is less conservative and better suited to asking "when did divergence start at this site."
 
-```{r}
-# =============================================================================
-# APPROACH 1: per-year, per-Site Wilcoxon test (UP vs TR), unpaired, using
-# individual tree BAI_norm values in that year. Answers "in year X, are TR
-# and UP trees already significantly different at this site?" -- run across
-# all years to see WHEN the divergence starts, not just whether it exists
-# on average.
-# =============================================================================
-
+```{r, fig.width=14, fig.height=12}
 MIN_N_YEAR_TEST <- 3   # minimum trees per Plot level, per Site x Year, to test
 
 year_test <- bai_norm %>%
@@ -416,16 +447,11 @@ year_test <- bai_norm %>%
   ungroup() %>%
   group_by(Site) %>%
   mutate(
-    p_holm = p.adjust(p.value, method = "holm"),   # CHANGED: Holm correction now
-                                                      # done PER SITE (~70 tests each),
-    label  = sig_star(p_holm)                        # not globally across all 339
-  ) %>%                                               # tests -- less conservative,
-  ungroup()                                           # answers "when at this site"
+    p_holm = p.adjust(p.value, method = "holm"),
+    label  = sig_star(p_holm)
+  ) %>%
+  ungroup()
 
-cat("Year-by-year UP vs TR test, per Site (Holm-adjusted across all tests):\n")
-print(year_test, n = Inf)
-
-# ── Plot: TR-UP difference over time, per Site, points colored by significance ──
 year_test %>%
   filter(!is.na(diff)) %>%
   mutate(sig = if_else(p_holm < 0.05, "p < 0.05", "p >= 0.05")) %>%
@@ -438,27 +464,13 @@ year_test %>%
   labs(x = "Year", y = "TR - UP (mean BAI/BA)", color = "Year-level test",
        title = "When does TR diverge from UP? Year-by-year Wilcoxon, per Site") +
   theme_bw()
-
-
 ```
 
-## BAI changepoint
+## Trend-based changepoint detection via `strucchange::breakpoints()`, not mean-shift (`cpt.mean()`) — `cpt.mean()` looks for an abrupt jump in the mean level and found nothing at any site, but ecological divergence in growth is typically gradual (a trend that steepens from some point on), not a step change. `breakpoints()` fits piecewise linear regressions (`diff ~ Year`) and finds where the *slope* changes, which fits that pattern much better. Run twice below — once for the UP vs TR difference, once for the TR vs TR dying difference — using the same method both times.
 
-```{r}
-# =============================================================================
-# APPROACH 2 (REVISED): trend-based changepoint detection via strucchange,
-# not mean-shift (cpt.mean). cpt.mean() looks for an ABRUPT jump in the mean
-# level and found nothing in any site -- but ecological divergence in growth
-# is typically GRADUAL (a trend that steepens from some point on), not a
-# step change. strucchange::breakpoints() fits piecewise linear regressions
-# (diff ~ Year) and finds where the SLOPE changes, which matches that
-# scenario much better.
-# =============================================================================
-
-# install.packages("strucchange")  # if not already installed
-library(strucchange)
-
-diff_series <- bai_norm_summary %>%
+```{r, fig.width=14, fig.height=12}
+# ---- Changepoint 1: TR - UP ----
+diff_series_up_tr <- bai_norm_summary %>%
   filter(Plot %in% c("UP", "TR"), Year > 1950) %>%
   select(Site, Plot, Year, mean_BAI_norm) %>%
   pivot_wider(names_from = Plot, values_from = mean_BAI_norm) %>%
@@ -466,7 +478,7 @@ diff_series <- bai_norm_summary %>%
   mutate(diff = TR - UP) %>%
   arrange(Site, Year)
 
-changepoints_by_site <- diff_series %>%
+changepoints_up_tr <- diff_series_up_tr %>%
   group_by(Site) %>%
   group_modify(~ {
     if (nrow(.x) < 10) return(tibble(breakpoint_year = NA_integer_, note = "too few years"))
@@ -476,34 +488,32 @@ changepoints_by_site <- diff_series %>%
   }) %>%
   ungroup()
 
-cat("Detected trend-breakpoint year(s) in TR-UP difference, per Site:\n")
-print(changepoints_by_site, n = Inf)
+kbl(changepoints_up_tr, booktabs = TRUE, escape = TRUE,
+    col.names = c("Site", "Breakpoint year", "Note"),
+    caption = "Detected trend-breakpoint year(s), TR - UP difference") %>%
+  kable_styling(latex_options = c("hold_position", "striped"))
+```
 
-# ── Plot: difference series per Site, with fitted piecewise trend and
-# detected breakpoint(s) marked, labeled with the year ─────────────────────
-
-y_top_diff <- diff_series %>%
+```{r, fig.width=14, fig.height=12}
+y_top_diff_up_tr <- diff_series_up_tr %>%
   group_by(Site) %>%
   summarise(y = max(diff, na.rm = TRUE), .groups = "drop")
 
-changepoints_labeled <- changepoints_by_site %>%
+changepoints_labeled_up_tr <- changepoints_up_tr %>%
   filter(!is.na(breakpoint_year)) %>%
-  left_join(y_top_diff, by = "Site") %>%
+  left_join(y_top_diff_up_tr, by = "Site") %>%
   group_by(Site) %>%
   mutate(y_pos = y * (1.05 + 0.12 * (row_number() - 1))) %>%   # stack labels if >1 breakpoint per site
   ungroup()
 
-cat("Breakpoint years per Site:\n")
-print(changepoints_labeled %>% select(Site, breakpoint_year), n = Inf)
-
-diff_series %>%
+diff_series_up_tr %>%
   ggplot(aes(x = Year, y = diff)) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
   geom_line(color = "grey30", linewidth = 0.5) +
   geom_smooth(method = "loess", se = FALSE, color = "#2a78d6", linewidth = 0.6) +
-  geom_vline(data = changepoints_by_site %>% filter(!is.na(breakpoint_year)),
+  geom_vline(data = changepoints_up_tr %>% filter(!is.na(breakpoint_year)),
              aes(xintercept = breakpoint_year), color = "#D85A30", linetype = "dashed", linewidth = 0.7) +
-  geom_text(data = changepoints_labeled,
+  geom_text(data = changepoints_labeled_up_tr,
             aes(x = breakpoint_year, y = y_pos, label = breakpoint_year),
             inherit.aes = FALSE, color = "#D85A30", size = 3, fontface = "bold") +
   facet_wrap(~Site, scales = "free_y") +
@@ -511,35 +521,71 @@ diff_series %>%
        title = "TR-UP difference over time, with detected trend-breakpoint(s)",
        subtitle = "Orange dashed line = detected slope-change year (strucchange::breakpoints); blue = loess trend") +
   theme_bw()
-
 ```
 
-## Lake Erie water levels
+```{r, fig.width=14, fig.height=12}
+# ---- Changepoint 2: TR dying - TR ----
+diff_series_tr_dying <- bai_norm_summary %>%
+  filter(Plot %in% c("TR", "TR dying"), Year > 1950) %>%
+  select(Site, Plot, Year, mean_BAI_norm) %>%
+  pivot_wider(names_from = Plot, values_from = mean_BAI_norm) %>%
+  filter(!is.na(TR), !is.na(`TR dying`)) %>%
+  mutate(diff = `TR dying` - TR) %>%
+  arrange(Site, Year)
 
-```{r}
-library(dplyr)
-library(ggplot2)
-library(lubridate)
+changepoints_tr_dying <- diff_series_tr_dying %>%
+  group_by(Site) %>%
+  group_modify(~ {
+    if (nrow(.x) < 10) return(tibble(breakpoint_year = NA_integer_, note = "too few years"))
+    bp <- breakpoints(diff ~ Year, data = .x)
+    if (all(is.na(bp$breakpoints))) return(tibble(breakpoint_year = NA_integer_, note = "no breakpoint detected"))
+    tibble(breakpoint_year = .x$Year[bp$breakpoints], note = "breakpoint")
+  }) %>%
+  ungroup()
 
-# =============================================================================
-# Lake Erie monthly water level, 1918-2026, from the Great Lakes Coordinating
-# Committee (this replaced the old GLERL dashboard CSV endpoint, which is
-# dead). Lake-wide monthly average -- individual NOAA CO-OPS stations near
-# Marblehead/Sandusky (e.g. station 9063079) don't have continuous verified
-# data back to 1950, so this is the standard long-term series to use instead.
-# Source page: https://www.greatlakescc.org/en/coordinating-committee-products-and-datasets/
-# =============================================================================
+kbl(changepoints_tr_dying, booktabs = TRUE, escape = TRUE,
+    col.names = c("Site", "Breakpoint year", "Note"),
+    caption = "Detected trend-breakpoint year(s), TR dying - TR difference") %>%
+  kable_styling(latex_options = c("hold_position", "striped"))
+```
 
-file_id <- "1s5H7_ilMRNC99OJQp3hPabrtWHP5U3ot"   # Lake Erie Monthly Mean Water Levels 1918 to 2026
+```{r, fig.width=14, fig.height=12}
+y_top_diff_tr_dying <- diff_series_tr_dying %>%
+  group_by(Site) %>%
+  summarise(y = max(diff, na.rm = TRUE), .groups = "drop")
+
+changepoints_labeled_tr_dying <- changepoints_tr_dying %>%
+  filter(!is.na(breakpoint_year)) %>%
+  left_join(y_top_diff_tr_dying, by = "Site") %>%
+  group_by(Site) %>%
+  mutate(y_pos = y * (1.05 + 0.12 * (row_number() - 1))) %>%
+  ungroup()
+
+diff_series_tr_dying %>%
+  ggplot(aes(x = Year, y = diff)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_line(color = "grey30", linewidth = 0.5) +
+  geom_smooth(method = "loess", se = FALSE, color = "#2a78d6", linewidth = 0.6) +
+  geom_vline(data = changepoints_tr_dying %>% filter(!is.na(breakpoint_year)),
+             aes(xintercept = breakpoint_year), color = "#D85A30", linetype = "dashed", linewidth = 0.7) +
+  geom_text(data = changepoints_labeled_tr_dying,
+            aes(x = breakpoint_year, y = y_pos, label = breakpoint_year),
+            inherit.aes = FALSE, color = "#D85A30", size = 3, fontface = "bold") +
+  facet_wrap(~Site, scales = "free_y") +
+  labs(x = "Year", y = "TR dying - TR (mean BAI/BA)",
+       title = "TR dying - TR difference over time, with detected trend-breakpoint(s)",
+       subtitle = "Orange dashed line = detected slope-change year (strucchange::breakpoints); blue = loess trend") +
+  theme_bw()
+```
+
+## Lake Erie monthly water level, 1918-2026 (Great Lakes Coordinating Committee, lake-wide average — replaces the discontinued GLERL dashboard CSV; individual NOAA CO-OPS stations near Marblehead/Sandusky don't have continuous verified data back to 1950).
+
+```{r, fig.width=14, fig.height=12}
+file_id <- "1s5H7_ilMRNC99OJQp3hPabrtWHP5U3ot"
 url <- paste0("https://drive.google.com/uc?export=download&id=", file_id)
 
 erie_wl_raw <- read.csv(url, skip = 9, na.strings = "-9999")
-
-cat("Columns found:\n")
-print(names(erie_wl_raw))
-head(erie_wl_raw)
-
-names(erie_wl_raw) <- trimws(names(erie_wl_raw))   # header has stray leading spaces (", Jan, Feb"...)
+names(erie_wl_raw) <- trimws(names(erie_wl_raw))   # header has stray leading spaces
 
 erie_wl_long <- erie_wl_raw %>%
   tidyr::pivot_longer(-Year, names_to = "Month", values_to = "water_level_m") %>%
@@ -550,14 +596,7 @@ erie_wl_long <- erie_wl_raw %>%
   ) %>%
   filter(!is.na(Date), is.finite(water_level_m))
 
-# ── Filter to 1950-2019 ──────────────────────────────────────────────────
-erie_wl_df <- erie_wl_long %>%
-  filter(Year >= 1950, Year <= 2019)
-
-cat("Rows:", nrow(erie_wl_df), "| Year range:", min(erie_wl_df$Year), "-", max(erie_wl_df$Year), "\n")
-head(erie_wl_df)
-
-# ── Plot ──────────────────────────────────────────────────────────────────
+erie_wl_df <- erie_wl_long %>% filter(Year >= 1950, Year <= 2019)
 mean_wl <- mean(erie_wl_df$water_level_m, na.rm = TRUE)
 
 ggplot(erie_wl_df, aes(x = Date, y = water_level_m)) +
@@ -569,48 +608,12 @@ ggplot(erie_wl_df, aes(x = Date, y = water_level_m)) +
        title = "Lake Erie monthly water level, 1950-2019",
        subtitle = "Great Lakes Coordinating Committee, lake-wide monthly average") +
   theme_bw()
+```
 
-# =============================================================================
-# ALTERNATIVE: NOAA CO-OPS Marblehead, OH station (9063079) directly, if you
-# need a single-station series rather than the lake-wide average. CO-OPS
-# "monthly_mean" product coverage varies by station -- verify availability
-# for 9063079 back to 1950 before relying on this (many stations only have
-# continuous digital records from the 1970s-90s onward).
-# =============================================================================
-# coops_url <- paste0(
-#   "https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?",
-#   "product=monthly_mean&application=NOS.COOPS.TAC.WL",
-#   "&station=9063079&begin_date=19500101&end_date=20191231",
-#   "&datum=IGLD&units=metric&time_zone=lst&format=csv"
-# )
-# marblehead_wl <- read.csv(coops_url)
-
-
-
-library(patchwork)
-
-# =============================================================================
-# 4-panel stacked figure (1 column x 4 rows): BAI/BA time series for OWC,
-# CRC, PTR (Lake Erie COMPASS sites), plus the Lake Erie water level series,
-# all sharing dashed grey vertical reference lines at 1986, 2006, 2015.
-# Requires bai_norm_summary (BAI/BA - Plot average chunk) and erie_wl_df /
-# mean_wl (Lake Erie water levels chunk) already computed.
-# =============================================================================
-
-library(patchwork)
-
-# =============================================================================
-# 4-panel stacked figure (1 column x 4 rows): BAI/BA time series for OWC,
-# CRC, PTR (Lake Erie COMPASS sites), plus the Lake Erie water level series,
-# all sharing dashed grey vertical reference lines at 1986, 2006, 2015.
-# Requires bai_norm_summary (BAI/BA - Plot average chunk) and erie_wl_df /
-# mean_wl (Lake Erie water levels chunk) already computed.
-# =============================================================================
-
+```{r, fig.width=14, fig.height=12}
 ref_years <- c(1986, 2006, 2015)
-x_range   <- c(1950, 2019)   # common range across all 4 panels -- water level
-                              # data only covers up to 2019, so BAI panels are
-                              # clipped to match, not the other way around
+x_range   <- c(1950, 2019)   # water level data only covers up to 2019 -- BAI
+                              # panels are clipped to match
 
 plot_bai_site <- function(site_name) {
   bai_norm_summary %>%
@@ -650,23 +653,9 @@ p_erie <- erie_wl_df %>%
   theme(legend.position = "right")
 ```
 
-## CB SLR Annapolis
+## Chesapeake Bay sea level (NOAA CO-OPS, Annapolis MD station 8575512 — chosen for its long, continuous tide gauge record since 1928, covering 1950-2019 with no major gaps).
 
-```{r}
-library(dplyr)
-library(ggplot2)
-
-# =============================================================================
-# Chesapeake Bay sea level, monthly mean, via NOAA CO-OPS API.
-# Station: Annapolis, MD (8575512) -- chosen because it has one of the
-# longest continuous tide gauge records in the Chesapeake Bay (since 1928),
-# covering 1950-2019 with no major gaps. Swap the station ID below if you
-# want a station closer to a specific COMPASS site instead, e.g.:
-#   8638610  Sewells Point / Norfolk, VA (record since 1927)
-#   8577330  Solomons Island, MD (record since 1937)
-#   8574680  Baltimore, MD (record since 1902, but more estuarine/riverine)
-# =============================================================================
-
+```{r, fig.width=14, fig.height=12}
 station_id <- "8575512"   # Annapolis, MD
 
 url <- paste0(
@@ -679,12 +668,6 @@ url <- paste0(
 
 cheasapeake_sl_raw <- read.csv(url)
 
-cat("Columns found:\n")
-print(names(cheasapeake_sl_raw))
-head(cheasapeake_sl_raw)
-
-# CO-OPS monthly_mean CSV typically has: Year, Month, Highest, MHHW, MHW, MSL,
-# MTL, MLW, MLLW, DTL, GT, MN, DHQ, DLQ, HWI, LWI, Lowest, Inferred
 cheasapeake_sl_df <- cheasapeake_sl_raw %>%
   mutate(
     Year  = as.integer(Year),
@@ -694,9 +677,6 @@ cheasapeake_sl_df <- cheasapeake_sl_raw %>%
   ) %>%
   filter(!is.na(Date), is.finite(sea_level_m), Year >= 1950, Year <= 2019)
 
-cat("Rows:", nrow(cheasapeake_sl_df), "| Year range:", min(cheasapeake_sl_df$Year), "-", max(cheasapeake_sl_df$Year), "\n")
-
-# ── Plot ──────────────────────────────────────────────────────────────────
 mean_sl <- mean(cheasapeake_sl_df$sea_level_m, na.rm = TRUE)
 
 ggplot(cheasapeake_sl_df, aes(x = Date, y = sea_level_m)) +
@@ -708,160 +688,83 @@ ggplot(cheasapeake_sl_df, aes(x = Date, y = sea_level_m)) +
        title = "Chesapeake Bay monthly mean sea level, 1950-2019",
        subtitle = paste0("NOAA CO-OPS station ", station_id, " (Annapolis, MD)")) +
   theme_bw()
+```
 
-library(patchwork)
-
-# =============================================================================
-# 4-panel stacked figure (1 column x 4 rows): BAI/BA time series for GWI,
-# MSM, SWH (Chesapeake Bay COMPASS sites), plus Chesapeake Bay sea level,
-# all sharing dashed grey vertical reference lines at 1986, 2006, 2015 and
-# an identical x-axis range. Requires bai_norm_summary (BAI/BA - Plot
-# average chunk) and cheasapeake_sl_df / mean_sl (CB SLR Annapolis chunk)
-# already computed.
-# =============================================================================
-
-ref_years <- c(1986, 2006, 2015)
-x_range   <- c(1950, 2019)   # common range across all 4 panels, matching the
-# sea level data's coverage
-
-plot_bai_site <- function(site_name) {
-    bai_norm_summary %>%
-        filter(Site == site_name, Plot %in% c("UP", "TR"), Year >= x_range[1], Year <= x_range[2]) %>%
-        mutate(Plot = factor(Plot, levels = c("UP", "TR"))) %>%
-        ggplot(aes(x = Year, y = mean_BAI_norm, color = Plot, fill = Plot)) +
-        geom_vline(xintercept = ref_years, color = "grey30", linetype = "dashed", linewidth = 0.5) +
-        geom_ribbon(aes(ymin = mean_BAI_norm - sd_BAI_norm, ymax = mean_BAI_norm + sd_BAI_norm),
-                    alpha = 0.15, color = NA) +
-        geom_line(linewidth = 0.6) +
-        scale_color_manual(values = zone_colors) +
-        scale_fill_manual(values = zone_colors) +
-        coord_cartesian(xlim = x_range) +
-        labs(x = NULL, y = "BAI/BA", title = site_name) +
-        theme_bw(base_size = 10)
-}
-
+```{r, fig.width=14, fig.height=12}
 p_gwi <- plot_bai_site("GWI")
 p_msm <- plot_bai_site("MSM")
 
-
 p_slr <- cheasapeake_sl_df %>%
-    mutate(Year = as.numeric(format(Date, "%Y")) + (as.numeric(format(Date, "%m")) - 0.5) / 12) %>%
-    filter(Year >= x_range[1], Year <= x_range[2]) %>%
-    ggplot(aes(x = Year, y = sea_level_m)) +
-    geom_vline(xintercept = ref_years, color = "grey30", linetype = "dashed", linewidth = 0.5) +
-    geom_hline(yintercept = mean_sl, color = "grey30", linetype = "dashed", linewidth = 0.5) +
-    geom_line(color = "#2a78d6", linewidth = 0.4) +
-    coord_cartesian(xlim = x_range) +
-    labs(x = "Year", y = "Sea level (m)", title = "Chesapeake Bay sea level (Annapolis)") +
-    theme_bw(base_size = 10)
+  mutate(Year = as.numeric(format(Date, "%Y")) + (as.numeric(format(Date, "%m")) - 0.5) / 12) %>%
+  filter(Year >= x_range[1], Year <= x_range[2]) %>%
+  ggplot(aes(x = Year, y = sea_level_m)) +
+  geom_vline(xintercept = ref_years, color = "grey30", linetype = "dashed", linewidth = 0.5) +
+  geom_hline(yintercept = mean_sl, color = "grey30", linetype = "dashed", linewidth = 0.5) +
+  geom_line(color = "#2a78d6", linewidth = 0.4) +
+  coord_cartesian(xlim = x_range) +
+  labs(x = "Year", y = "Sea level (m)", title = "Chesapeake Bay sea level (Annapolis)") +
+  theme_bw(base_size = 10)
 
-(p_gwi / p_msm /  p_slr) +
-    plot_layout(ncol = 1, guides = "collect") +
-    plot_annotation(tag_levels = "a") &
-    theme(legend.position = "right")
+(p_gwi / p_msm / p_slr) +
+  plot_layout(ncol = 1, guides = "collect") +
+  plot_annotation(tag_levels = "a") &
+  theme(legend.position = "right")
 ```
 
-## Manual field DBH
+## Manual field DBH — annual DBH measurements by plot, with paired Wilcoxon tests (site x year groups with only one Plot level present are dropped first, since a comparison needs at least two groups).
 
-```{r}
+```{r, fig.width=14, fig.height=12}
 dbh <- readRDS("dbh.rds")
 
-library(tidyverse)
-
 dbh_long <- dbh %>%
   select(Site, Plot, Tree_Code, starts_with("DBH_cm_")) %>%
-  pivot_longer(
-    cols = starts_with("DBH_cm_"),
-    names_to = "Year",
-    values_to = "DBH"
-  ) %>%
-  mutate(
-    Year = readr::parse_number(Year)
-  ) %>%
-  filter(
-    !is.na(DBH),
-    !is.na(Plot),
-    Site != ""
-  )
+  pivot_longer(starts_with("DBH_cm_"), names_to = "Year", values_to = "DBH") %>%
+  mutate(Year = readr::parse_number(Year)) %>%
+  filter(!is.na(DBH), !is.na(Plot), Plot != "", Site != "")
 
 dbh_summary <- dbh_long %>%
   group_by(Site, Plot, Year) %>%
-  summarise(
-    mean_DBH = mean(DBH, na.rm = TRUE),
-    sd_DBH   = sd(DBH, na.rm = TRUE),
-    n        = n(),
-    .groups = "drop"
-  )
+  summarise(mean_DBH = mean(DBH, na.rm = TRUE), sd_DBH = sd(DBH, na.rm = TRUE), n = n(), .groups = "drop")
 
-ggplot(
-  dbh_summary,
-  aes(
-    x = Year,
-    y = mean_DBH,
-    color = Plot,
-    group = Plot
-  )
-) +
+ggplot(dbh_summary, aes(x = Year, y = mean_DBH, color = Plot, group = Plot)) +
   geom_line(linewidth = 1) +
   geom_point(size = 3) +
-  geom_errorbar(
-    aes(
-      ymin = mean_DBH - sd_DBH,
-      ymax = mean_DBH + sd_DBH
-    ),
-    width = 0.15,
-    linewidth = 0.6
-  ) +
+  geom_errorbar(aes(ymin = mean_DBH - sd_DBH, ymax = mean_DBH + sd_DBH), width = 0.15, linewidth = 0.6) +
   facet_wrap(~Site, scales = "free_y") +
-  scale_x_continuous(
-    breaks = c(2022, 2023, 2024, 2025)
-  ) +
-  labs(
-    x = "Year",
-    y = "DBH (cm)",
-    color = "Plot"
-  ) +
+  scale_x_continuous(breaks = c(2022, 2023, 2024, 2025)) +
+  labs(x = "Year", y = "DBH (cm)", color = "Plot") +
   theme_bw(base_size = 14) +
-  theme(
-    legend.position = "bottom",
-    strip.text = element_text(face = "bold")
-  )
+  theme(legend.position = "bottom", strip.text = element_text(face = "bold"))
+```
 
+```{r, fig.width=14, fig.height=12}
+# guard: wilcox_test() needs at least 2 distinct Plot levels per Site x Year
+# group to form a comparison -- combn(group.levels, 2) errors with "n < m"
+# when only 1 level is present, so those groups are dropped before testing
+dropped_groups <- dbh_long %>%
+  group_by(Site, Year) %>%
+  filter(n_distinct(Plot) < 2) %>%
+  distinct(Site, Year)
 
-#####################
-library(tidyverse)
-library(ggpubr)
+dbh_long_testable <- dbh_long %>%
+  group_by(Site, Year) %>%
+  filter(n_distinct(Plot) >= 2) %>%
+  ungroup()
 
-dbh_long <- dbh %>%
-  select(Site, Plot, Tree_Code, starts_with("DBH_cm_")) %>%
-  pivot_longer(
-    starts_with("DBH_cm_"),
-    names_to = "Year",
-    values_to = "DBH"
-  ) %>%
-  mutate(
-    Year = readr::parse_number(Year)
-  ) %>%
-  filter(
-    !is.na(DBH),
-    !is.na(Plot),
-    Plot != "",
-    Site != ""
-  )
-
-dbh_summary <- dbh_long %>%
-  group_by(Site, Plot, Year) %>%
-  summarise(
-    mean_DBH = mean(DBH, na.rm = TRUE),
-    sd_DBH   = sd(DBH, na.rm = TRUE),
-    .groups = "drop"
-  )
-
-library(rstatix)
-
-wilcox_results <- dbh_long %>%
+wilcox_results <- dbh_long_testable %>%
   group_by(Site, Year) %>%
   wilcox_test(DBH ~ Plot) %>%
   adjust_pvalue(method = "BH") %>%
   add_significance("p.adj")
+
+if (nrow(dropped_groups) > 0) {
+  kbl(dropped_groups, booktabs = TRUE, escape = TRUE,
+      col.names = c("Site", "Year"),
+      caption = "Site x Year groups excluded (only one Plot level present)") %>%
+    kable_styling(latex_options = c("hold_position"))
+}
+
+kbl(wilcox_results, booktabs = TRUE, escape = TRUE, digits = 4,
+    caption = "DBH Wilcoxon test, by Site and Year (BH-adjusted)") %>%
+  kable_styling(latex_options = c("hold_position", "striped"))
 ```
